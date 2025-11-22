@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Snack Scanner (Camera + AI)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 16px; }
+    .wrap { display:flex; gap:16px; flex-wrap:wrap; align-items:flex-start; }
+    video, canvas { border-radius:8px; box-shadow:0 6px 18px rgba(0,0,0,.12); }
+    video { width:480px; height:360px; background:#000; object-fit:cover; }
+    .panel { max-width:420px; }
+    .badge { display:inline-block; padding:6px 10px; border-radius:14px; background:#eee; margin-right:6px; }
+    .good { color: #064e3b; font-weight:700; }
+    .bad { color:#7f1d1d; font-weight:700; }
+    .unknown { color:#374151; font-weight:700; }
+    li { margin-bottom:6px; }
+    button { padding:8px 12px; border-radius:8px; border:1px solid #ddd; background:white; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <h1>Snack Scanner — Camera + In-Browser AI</h1>
+  <p>Allows your camera to be scanned locally in the browser to detect/label visible snacks and show a simple “good for diet?” hint. Models run locally — no backend required.</p>
+
+  <div class="wrap">
+    <div>
+      <video id="video" autoplay playsinline></video>
+      <canvas id="overlay" width="480" height="360" style="position:relative; top:-360px; left:0; pointer-events:none;"></canvas>
+    </div>
+
+    <div class="panel">
+      <div style="margin-bottom:8px">
+        <button id="startBtn">Start camera</button>
+        <button id="stopBtn" disabled>Stop</button>
+      </div>
+
+      <div>
+        <strong>Status:</strong> <span id="status">idle</span>
+      </div>
+
+      <h3>Detections</h3>
+      <ul id="detections"></ul>
+
+      <h3>Diet hint</h3>
+      <div id="dietHint">No detection yet.</div>
+
+      <h4>Model info</h4>
+      <div id="modelInfo">Loading models…</div>
+
+      <hr />
+      <small>
+        Notes: This is a best-effort detector using general models (COCO-SSD + MobileNet). For higher accuracy on specific snack items, train a custom model (e.g., Teachable Machine) and swap the model URL.
+      </small>
+    </div>
+  </div>
+
+  <!-- TensorFlow.js -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.11.0/dist/tf.min.js"></script>
+  <!-- Coco-SSD object detection model -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.2/dist/coco-ssd.min.js"></script>
+  <!-- MobileNet (image classification) -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.0/dist/mobilenet.min.js"></script>
+
+  <script>
+  (async () => {
+    // UI elements
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const ctx = overlay.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const detectionsEl = document.getElementById('detections');
+    const dietHintEl = document.getElementById('dietHint');
+    const modelInfoEl = document.getElementById('modelInfo');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+
+    let stream = null;
+    let cocoModel = null;
+    let mobilenetModel = null;
+    let running = false;
+    const detectIntervalMs = 900;
+
+    // Basic rules for "good for diet?" — lightweight defaults you can customize
+    const dietRules = {
+      // healthy-ish
+      'banana': 'likely healthy — whole fruit, fiber and potassium.',
+      'apple': 'likely healthy — whole fruit, fiber and vitamins.',
+      'orange': 'likely healthy — whole fruit, vitamin C source.',
+      'broccoli': 'healthy — vegetable.',
+      'carrot': 'healthy — vegetable / crunchy snack option.',
+      // neutral/depends
+      'bottle': 'unknown — could be water (good) or sugary drink (not good). Check label.',
+      'cup': 'unknown — depends on contents.',
+      'bowl': 'unknown — depends on contents.',
+      'sandwich': 'depends — could be healthy or high-calorie.',
+      // likely less healthy
+      'pizza': 'likely not ideal as a frequent snack — higher calories, refined carbs.',
+      'donut': 'likely not ideal — high sugar and refined carbs.',
+      'chocolate': 'depends — small dark chocolate may be okay, bars often high in sugar.',
+      'fries': 'likely not ideal — fried, high in fat and salt.',
+      'hot dog': 'likely not ideal — processed meat.',
+      // fallback
+      'unknown': 'Unable to classify with confidence. Consider checking packaging or a nutrition app.'
+    };
+
+    // start/stop handlers
+    startBtn.addEventListener('click', startCamera);
+    stopBtn.addEventListener('click', stopCamera);
+
+    async function startCamera() {
+      if (running) return;
+      try {
+        status('Requesting camera…');
+        stream = await navigator.mediaDevices.getUserMedia({ video: { width:480, height:360 }, audio: false });
+        video.srcObject = stream;
+        await video.play();
+        running = true;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        status('Camera started. Loading models…');
+
+        // Load models (if not already)
+        if (!cocoModel) cocoModel = await cocoSsd.load();
+        if (!mobilenetModel) mobilenetModel = await mobilenet.load({ version: 2, alpha: 1 });
+        modelInfoEl.textContent = 'Models loaded (COCO-SSD + MobileNet).';
+        status('Models ready. Scanning…');
+
+        scanLoop();
+      } catch (err) {
+        console.error(err);
+        status('Camera error: ' + (err.message || err));
+      }
+    }
+
+    function stopCamera() {
+      if (!running) return;
+      running = false;
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      status('Stopping camera…');
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        video.srcObject = null;
+        stream = null;
+      }
+      ctx.clearRect(0,0,overlay.width, overlay.height);
+      status('Stopped');
+    }
+
+    function status(text) { statusEl.textContent = text; }
+
+    // Utility: draw bounding boxes
+    function drawBoxes(predictions) {
+      ctx.clearRect(0,0,overlay.width, overlay.height);
+      ctx.lineWidth = 2;
+      ctx.font = '14px sans-serif';
+      predictions.forEach(p => {
+        const [x,y,width,height] = p.bbox;
+        ctx.strokeStyle = 'rgba(0,150,255,0.9)';
+        ctx.strokeRect(x,y,width,height);
+        const label = `${p.class} ${(p.score*100).toFixed(0)}%`;
+        ctx.fillStyle = 'rgba(0,150,255,0.95)';
+        const textWidth = ctx.measureText(label).width + 8;
+        ctx.fillRect(x, Math.max(0,y-22), textWidth, 20);
+        ctx.fillStyle = 'white';
+        ctx.fillText(label, x+4, Math.max(0,y-8));
+      });
+    }
+
+    // Main loop: detect with coco-ssd and classify with mobilenet as fallback
+    async function scanOnce() {
+      if (!running) return;
+      try {
+        // Run coco-ssd detection
+        const predictions = await cocoModel.detect(video, 5);
+        drawBoxes(predictions);
+
+        // Update detections list
+        detectionsEl.innerHTML = '';
+        if (predictions.length === 0) {
+          detectionsEl.innerHTML = '<li>No objects detected.</li>';
+          dietHintEl.textContent = 'No snack detected.';
+          return;
+        }
+
+        // Show up to top 5 predictions
+        for (let p of predictions.slice(0,5)) {
+          const li = document.createElement('li');
+          li.textContent = `${p.class} — ${(p.score*100).toFixed(1)}%`;
+          detectionsEl.appendChild(li);
+        }
+
+        // Find likely snack classes from predictions
+        // Use class names from COCO as starting point (apple, banana, orange, sandwich, donut, pizza, bottle, cup, bowl)
+        const prioritized = predictions.sort((a,b) => b.score - a.score);
+        let chosen = prioritized[0]; // default pick top
+        // If top class is generic (person, chair, etc), try to run classifier on a cropped center region
+        const genericClasses = new Set(['person','bottle','cup','bowl','chair','dining table','book','remote']);
+        let finalLabel = chosen.class;
+        let finalConfidence = chosen.score;
+
+        if (genericClasses.has(chosen.class) && chosen.score < 0.75) {
+          // run MobileNet classification on current video frame as a fallback
+          const capture = captureFrameToCanvas(video);
+          const logits = await mobilenetModel.classify(capture);
+          if (logits && logits.length) {
+            finalLabel = logits[0].className.split(',')[0].toLowerCase();
+            finalConfidence = logits[0].probability;
+            // add to detections list
+            const li = document.createElement('li');
+            li.textContent = `mobilenet: ${logits[0].className} — ${(finalConfidence*100).toFixed(1)}%`;
+            detectionsEl.appendChild(li);
+          }
+        } else {
+          finalLabel = chosen.class.toLowerCase();
+          finalConfidence = chosen.score;
+        }
+
+        // Map label to diet hint rules (simple)
+        const simpleKey = Object.keys(dietRules).find(k => finalLabel.includes(k)) || 'unknown';
+        const hint = dietRules[simpleKey] || dietRules['unknown'];
+
+        // present diet hint and confidence
+        dietHintEl.innerHTML = `<span class="${simpleKey==='unknown'?'unknown': (['donut','pizza','fries','hot dog'].includes(simpleKey)?'bad':'good')}">
+          ${hint}</span> <br><small>Detected: <strong>${finalLabel}</strong> — ${(finalConfidence*100).toFixed(1)}% confidence.</small>`;
+
+      } catch (err) {
+        console.error('Scan error', err);
+        status('Scan error: ' + (err.message || err));
+      }
+    }
+
+    function captureFrameToCanvas(videoEl) {
+      const tmp = document.createElement('canvas');
+      tmp.width = videoEl.videoWidth || 480;
+      tmp.height = videoEl.videoHeight || 360;
+      const tctx = tmp.getContext('2d');
+      tctx.drawImage(videoEl, 0, 0, tmp.width, tmp.height);
+      return tmp;
+    }
+
+    // Loop
+    async function scanLoop() {
+      while (running) {
+        await scanOnce();
+        await new Promise(r => setTimeout(r, detectIntervalMs));
+      }
+    }
+
+    // cleanup on unload
+    window.addEventListener('beforeunload', () => {
+      if (stream) stream.getTracks().forEach(t => t.stop());
+    });
+
+    // optional: expose functions (for debugging)
+    window.snackScanner = { startCamera, stopCamera };
+
+    // initial status
+    status('Ready. Click "Start camera". Models will load when camera starts.');
+  })();
+  </script>
+</body>
+</html>
